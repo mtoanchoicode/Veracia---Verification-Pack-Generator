@@ -29,7 +29,7 @@ class RetrievalCandidate:
     location: str
     text: str
 
-
+LINE_RE = re.compile(r'^L(\d{3}):\s*(.*)$')
 class DocumentStore:
     def __init__(self, docs_dir):
         self.docs_dir = Path(docs_dir)
@@ -40,17 +40,18 @@ class DocumentStore:
     def _load_documents(self):
         for doc_path in sorted(self.docs_dir.glob("*.txt")):
             doc_id = doc_path.stem
-            with open(doc_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-            
-            self.documents[doc_id] = content
-            
-            # Index by line with line numbers
-            lines = content.split('\n')
             self.line_index[doc_id] = []
-            for i, line in enumerate(lines, 1):
-                if line.strip():  # Only index non-empty lines
-                    self.line_index[doc_id].append((i, line.strip()))
+
+            with open(doc_path, 'r', encoding='utf-8') as f:
+                for raw_line in f:
+                    match = LINE_RE.match(raw_line.strip())
+                    if not match:
+                        continue
+
+                    line_num = int(match.group(1))
+                    text = match.group(2)
+
+                    self.line_index[doc_id].append((line_num, text))
     
     def get_all_segments(self):
         segments = []
@@ -405,92 +406,86 @@ Respond in JSON format:
         llm_result,
         candidates
     ):        
-        # Collect verdicts
-        verdicts = []
-        if rule_result["result"] in ["SUPPORTED", "NOT_SUPPORTED", "INSUFFICIENT"]:
-            verdicts.append(rule_result["result"])
-        if nlu_result.get("result") in ["SUPPORTED", "NOT_SUPPORTED", "INSUFFICIENT"]:
-            verdicts.append(nlu_result["result"])
-        if llm_result.get("result") in ["SUPPORTED", "NOT_SUPPORTED", "INSUFFICIENT"]:
-            verdicts.append(llm_result["result"])
-        
-        # Priority: if LLM says SUPPORTED and at least one other agrees, it's SUPPORTED
-        # If LLM says NOT_SUPPORTED and one other agrees, it's NOT_SUPPORTED
-        # Otherwise INSUFFICIENT
-        
         rule_verdict = rule_result.get("result", "INSUFFICIENT")
-        
-        # Count supporting evidence
+        nlu_verdict = nlu_result.get("result", "INSUFFICIENT")
+        llm_verdict = llm_result.get("result", "INSUFFICIENT")
+
+        verdicts = [rule_verdict, nlu_verdict, llm_verdict]
+
         support_count = verdicts.count("SUPPORTED")
         not_support_count = verdicts.count("NOT_SUPPORTED")
-        
-        # Final decision logic
-        if rule_verdict == "SUPPORTED" and support_count >= 2:
-            final_label = "SUPPORTED"
-        elif rule_verdict == "SUPPORTED" and support_count >= 1:
-            final_label = "SUPPORTED"
-        elif rule_verdict == "NOT_SUPPORTED" and not_support_count >= 1:
+
+        # 1. LLM contradiction is a hard veto
+        if llm_verdict == "NOT_SUPPORTED":
             final_label = "NOT_SUPPORTED"
-        elif support_count >= 2:
+
+        # 2. Strong support requires LLM + another signal
+        elif llm_verdict == "SUPPORTED" and (
+            nlu_verdict == "SUPPORTED" or rule_verdict == "SUPPORTED"
+        ):
             final_label = "SUPPORTED"
+
+        # 3. Consensus contradiction
         elif not_support_count >= 2:
             final_label = "NOT_SUPPORTED"
+
+        # 4. Weak consensus support (no LLM)
+        elif support_count >= 2 and llm_verdict != "NOT_SUPPORTED":
+            final_label = "SUPPORTED"
+
+        # 5. Otherwise
         else:
             final_label = "INSUFFICIENT"
-        
+
         evidence_items = []
-        
+
         if final_label == "SUPPORTED":
-            # Collect evidence from best matches
             best_candidates = []
-            
-            # Add from rule-based
-            if rule_result.get("best_match_location") and rule_result.get("score", 0) >= 0.5:
+
+            # Rule-based evidence
+            if rule_verdict == "SUPPORTED" and rule_result.get("best_match_location"):
                 for cand in candidates:
                     if f"{cand.doc_id}:{cand.location}" == rule_result["best_match_location"]:
                         best_candidates.append(cand)
                         break
-            
-            # Add from NLU
-            if nlu_result.get("best_match_location") and nlu_result.get("score", 0) >= 0.6:
+
+            # NLU evidence
+            if nlu_verdict == "SUPPORTED" and nlu_result.get("best_match_location"):
                 for cand in candidates:
                     loc_str = f"{cand.doc_id}:{cand.location}"
                     if loc_str == nlu_result["best_match_location"]:
                         if cand not in best_candidates:
                             best_candidates.append(cand)
                         break
-            
-            # Add from LLM
-            if llm_result.get("best_evidence"):
-                # Try to find matching candidate
+
+            # LLM evidence
+            if llm_verdict == "SUPPORTED" and llm_result.get("best_evidence"):
                 for cand in candidates[:3]:
-                    if llm_result["best_evidence"] in cand.text or cand.text in llm_result.get("best_evidence", ""):
+                    if llm_result["best_evidence"] in cand.text or cand.text in llm_result["best_evidence"]:
                         if cand not in best_candidates:
                             best_candidates.append(cand)
                         break
-            
-            # If no specific evidence found, use top candidate
+
+            # Fallback
             if not best_candidates and candidates:
                 best_candidates = [candidates[0]]
-            
-            # Convert to evidence items
-            for cand in best_candidates[:3]:  # Max 3 evidence items
-                # Find line range
+
+            # Build evidence items
+            for cand in best_candidates[:3]:
                 start_line, end_line = self.doc_store.find_line_number(cand.doc_id, cand.text)
                 if start_line == 0:
-                    # Fallback to location from candidate
                     line_num = int(re.search(r'L(\d+)', cand.location).group(1))
                     location = f"L{line_num:03d}-L{line_num:03d}"
                 else:
                     location = f"L{start_line:03d}-L{end_line:03d}"
-                
+
                 evidence_items.append({
                     "doc_id": cand.doc_id,
                     "location": location,
                     "snippet": cand.text,
                     "score": round(cand.score, 3)
                 })
-        
+
         return final_label, evidence_items
     
     def _explain_decision(self, rule_result, nlu_result, llm_result):
@@ -547,7 +542,7 @@ class VerificationPipeline:
                 "claim": verification.claim,
                 "label": verification.label,
                 "evidence": verification.evidence,
-                "verification_details": verification.verification_details
+                # "verification_details": verification.verification_details
             })
             
             print(f"    → {verification.label}")
@@ -573,6 +568,7 @@ class VerificationPipeline:
             "retrieval_log": retrieval_log
         }
 
+from eval import run_eval
 
 def main():
     parser = argparse.ArgumentParser(description="Claim verification with triple verification")
@@ -637,6 +633,8 @@ def main():
         total = len(result["claims"])
         print(f"  {result['qid']}: {supported}/{total} SUPPORTED, {insufficient} INSUFFICIENT, {not_supported} NOT_SUPPORTED")
 
+    run_eval(args.out)
 
 if __name__ == "__main__":
     main()
+    
