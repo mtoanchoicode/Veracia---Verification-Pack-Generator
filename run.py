@@ -336,7 +336,6 @@ class TripleVerifier:
         }
     
     def _verify_llm(self, claim, candidates, question):
-        """LLM-based verification using OpenAI."""
         if not openai.api_key:
             return {"result": "SKIPPED", "reason": "OpenAI API key not available"}
         
@@ -499,9 +498,7 @@ Respond in JSON format:
         return " | ".join(parts)
 
 
-class VerificationPipeline:
-    """Main pipeline for claim verification."""
-    
+class VerificationPipeline:    
     def __init__(self, docs_dir, openai_api_key = None):
         self.doc_store = DocumentStore(docs_dir)
         self.retriever = HybridRetriever(self.doc_store)
@@ -562,7 +559,6 @@ class VerificationPipeline:
         
         return {
             "qid": qid,
-            "question": question,
             "answer": answer,
             "claims": claim_results,
             "retrieval_log": retrieval_log
@@ -624,7 +620,7 @@ def main():
         for result in results:
             f.write(json.dumps(result, ensure_ascii=False) + '\n')
     
-    print(f"\n✓ Wrote {len(results)} verification packs to {output_file}")
+    print(f"\nWrote {len(results)} verification packs to {output_file}")
     print(f"\nSummary:")
     for result in results:
         supported = sum(1 for c in result["claims"] if c["label"] == "SUPPORTED")
